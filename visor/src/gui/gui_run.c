@@ -1,0 +1,634 @@
+/* gui_run.c - the menu event loop, password prompt and teardown */
+#include "gui_internal.h"
+
+static void wipe16(CHAR16 *s, UINTN n) {
+    volatile CHAR16 *p = (volatile CHAR16*)s;
+    while (n--) *p++ = 0;
+}
+
+static void move_menu_focus(gui_state_t *state, UINT16 scan) {
+    if (scan == SCAN_LEFT || scan == SCAN_RIGHT) {
+        int right = scan == SCAN_RIGHT;
+        if (state->power_icons && state->focus != FOCUS_ENTRIES) {
+            if (state->focus == FOCUS_POWER && right != power_on_right(state))
+                focus_power_action(state, POWER_HELP);
+            else if (state->focus == FOCUS_HELP && right == power_on_right(state))
+                state->focus = FOCUS_POWER;
+            return;
+        }
+
+        state->focus = FOCUS_ENTRIES;
+        if (!state->entry_count) return;
+        if (right)
+            state->selected = (state->selected + 1) % state->entry_count;
+        else
+            state->selected = state->selected ? state->selected - 1 : state->entry_count - 1;
+        return;
+    }
+
+    int up = scan == SCAN_UP;
+    int toward_power = up == power_on_top(state);
+    UINTN last = state->power_icons ? POWER_HELP - 1 : POWER_ACTION_COUNT - 1;
+    if (state->focus == FOCUS_ENTRIES) {
+        if (toward_power) focus_power_action(state, up ? last : 0);
+    } else if (state->focus == FOCUS_HELP) {
+        if (!toward_power) state->focus = FOCUS_ENTRIES;
+    } else if (up && state->power_sel > 0) {
+        state->power_sel--;
+    } else if (!up && state->power_sel < last) {
+        state->power_sel++;
+    } else if (!toward_power) {
+        state->focus = FOCUS_ENTRIES;
+    }
+}
+
+boot_entry_t* gui_run(gui_state_t *state) {
+    EFI_STATUS status;
+    EFI_INPUT_KEY key;
+
+    state->timeout_start = efi_get_tick();
+    state->action = VISOR_ACTION_BOOT;
+    state->help_open = 0;
+
+    BS->SetWatchdogTimer(0, 0, 0, NULL);
+
+    if (!state->gptw_suppressed)
+        gpt_warn_run(state);
+
+    if (state->yeat_theme) {
+        boot_entry_t *entry = NULL;
+        if (yeat_run(state, &entry)) return entry;
+    }
+
+    if (state->timeout == 0) {
+        state->running = 0;
+    }
+
+    INTN last_remaining = -2;
+    int  need_redraw = 1;
+    int  full_redraw = 1;
+    int  intro_fade = 1;
+
+    state->ss_last_input_ms = efi_get_tick();
+
+    while (state->running) {
+
+        if (state->sound_poll) state->sound_poll();
+
+        if (state->screensaver && state->ss_level != SS_LEVEL_AWAKE) {
+            if (ss_input_pending(state)) {
+                int was_blank = (state->ss_level == SS_LEVEL_BLANK);
+                ss_wake(state);
+                ss_transition_to_menu(state, was_blank);
+                need_redraw = 0;
+                full_redraw = 0;
+                intro_fade = 0;
+
+                state->timeout_start = efi_get_tick();
+                last_remaining = -2;
+                continue;
+            }
+
+            if (state->ss_level == SS_LEVEL_DIM) {
+                int rd = anim_tick(state);
+                if (state->ss_keep_clock && clock_needs_tick(state)) rd = 1;
+                if (rd) { ss_draw_frame(state); gui_present(state); }
+            }
+
+            if (ss_tick(state) && state->ss_level == SS_LEVEL_BLANK) {
+                gui_fade_out(state);
+
+                if (state->bg_anim) state->bg_anim->next_ms = 0;
+            }
+
+            efi_sleep(state->ss_level == SS_LEVEL_BLANK ? 120 : 60);
+            continue;
+        }
+
+        if (state->help_open || cap_overlay_live(state))
+            state->ss_last_input_ms = efi_get_tick();
+
+        if (ss_tick(state) && state->ss_level == SS_LEVEL_DIM) {
+            ss_transition_to_saver(state);
+            continue;
+        }
+
+        if (state->cap_mode == 3 && state->cap_gif) {
+            UINT64 el = efi_get_tick() - state->cap_start_ms;
+            if (el >= state->cap_next_due_ms) {
+                need_redraw = 1;
+                full_redraw = 1;
+                if (state->bg_anim && state->bg_anim->frame_count > 1)
+                    state->scene_valid = 0;
+            }
+        }
+
+        if (need_redraw) {
+            INTN ghost_y = cursor_lift(state);
+            if (state->help_open || cap_overlay_live(state) ||
+                state->version_mode || state->snap_mode) full_redraw = 1;
+            gui_draw_menu(state, !full_redraw);
+            if (state->editing) draw_editor_overlay(state);
+
+            if (state->cap_mode == 3 && state->cap_gif) {
+                if (!cap_grab_due_frames(state)) {
+                    if (cap_gif_count(state->cap_gif)) {
+                        state->cap_mode = 4;
+                    } else {
+                        cap_gif_free(state->cap_gif);
+                        state->cap_gif = NULL;
+                        state->cap_mode = 0;
+                        cap_set_toast(state, L"Recording failed",
+                                      L"Not enough memory to encode a frame", 1);
+                    }
+                }
+            }
+
+            if (cap_overlay_live(state)) cap_draw_overlay(state);
+
+            if (state->cap_mode == 4) {
+                gui_present(state);
+                cap_finish_record(state);
+                gui_draw_menu(state, 0);
+                cap_draw_overlay(state);
+            }
+            if (state->help_open) draw_help_overlay(state);
+
+            if (state->sound_start) {
+                void (*start)(void) = state->sound_start;
+                state->sound_start = NULL;
+                start();
+            }
+
+            /* Put the pointer into the backbuffer before anything reaches the
+             * screen. Painting it after the present instead leaves the cursor
+             * missing for the whole length of that blit - a full-screen one
+             * costs milliseconds - which is what reads as the cursor blinking
+             * out while the mouse moves. */
+            int cursor_on = (state->cursor_active && !state->editing);
+            if (cursor_on) {
+                cursor_compose(state);
+                cursor_on = state->cursor_saved;
+            }
+
+            if (intro_fade && full_redraw && !state->editing) {
+                gui_fade_in_current(state);
+                intro_fade = 0;
+            } else if (full_redraw || state->editing) {
+                gui_present(state);
+            } else {
+                for (int b = 0; b < state->band_n; b++)
+                    gui_present_band(state, state->band_y[b], state->band_h[b]);
+                if (ghost_y >= 0) gui_present_band(state, ghost_y, state->cursor_box_h);
+
+                if (state->clock_dirty)
+                    gui_present_band(state, state->clock_y, state->clock_h);
+
+                /* The cursor can sit outside every band the menu just
+                 * redrew, so its own strip still has to be pushed out. */
+                if (cursor_on)
+                    gui_present_band(state, cursor_box_y(state), state->cursor_box_h);
+            }
+            if (state->editing) intro_fade = 0;
+            need_redraw = state->anim_active || state->page_anim || state->hp_anim;
+            full_redraw = 0;
+        }
+
+        if (!state->editing) {
+            int menu_rd = 0;
+            int help_was_open = state->help_open;
+            int pr = poll_pointer(state, &menu_rd);
+            if (pr || menu_rd) state->ss_last_input_ms = efi_get_tick();
+            if (help_was_open != state->help_open) need_redraw = full_redraw = 1;
+            if (pr == 1) {
+                state->running = 0;
+                break;
+            }
+            if (menu_rd) {
+                need_redraw = 1;
+                if (menu_rd == 2) full_redraw = 1;
+            }
+            else if (pr == 2 && state->cursor_active && !need_redraw)
+                cursor_move(state);
+        }
+
+        status = ST->ConIn->ReadKeyStroke(ST->ConIn, &key);
+        if (!EFI_ERROR(status)) {
+            state->ss_last_input_ms = efi_get_tick();
+
+            if (state->timeout_active) { state->timeout_active = 0; need_redraw = 1; full_redraw = 1; }
+
+            int help_key = key.UnicodeChar == 'h' || key.UnicodeChar == 'H' ||
+                           key.UnicodeChar == '?';
+            if (state->help_open) {
+                if (help_key || key.UnicodeChar == 0x1B ||
+                    (key.UnicodeChar == 0 && key.ScanCode == SCAN_ESC)) {
+                    state->help_open = 0;
+                    need_redraw = full_redraw = 1;
+                } else if (VISOR_HAS_FILEBROWSE && !state->version_mode && !state->snap_mode &&
+                           (key.UnicodeChar == 'b' || key.UnicodeChar == 'B')) {
+                    state->help_open = 0;
+                    open_browser(state);
+                    need_redraw = full_redraw = 1;
+                } else if (key.UnicodeChar == 'v' || key.UnicodeChar == 'V') {
+                    state->focus = FOCUS_ENTRIES;
+                    state->help_open = 0;
+                    open_alternate(state);
+                    need_redraw = full_redraw = 1;
+                }
+                continue;
+            }
+
+            if (key.UnicodeChar == 0x00 &&
+                (key.ScanCode == 0x10 || key.ScanCode == 0x14)) {
+                if (key.ScanCode == 0x10) {
+                    if (state->cap_mode == 0) cap_do_screenshot(state);
+                } else {
+                    if (state->cap_mode == 0) cap_start_record(state);
+                    else cap_cancel_record(state);
+                }
+                need_redraw = 1; full_redraw = 1;
+                continue;
+            }
+
+            if (state->editing) {
+                if (editor_key(state, &key) == 1) {
+                    state->action = VISOR_ACTION_BOOT;
+                    state->running = 0;
+                    break;
+                }
+                need_redraw = full_redraw = 1;
+                continue;
+            }
+
+            if (browse_active(state)) {
+                fb_t *bs = state->browse;
+                CHAR16 bu = key.UnicodeChar;
+                if (bu >= 'a' && bu <= 'z') bu -= 32;
+                if (bu == 0x1B || (bu == 0 && key.ScanCode == SCAN_ESC) || bu == 'Q') {
+                    close_browser(state);
+                    need_redraw = full_redraw = 1;
+                } else if (bs) {
+                    UINTN before = bs->cursor;
+                    int refresh = 0;
+                    if (bu == 0x0D) {
+                        if (browser_activate(state)) {
+                            state->running = 0;
+                            break;
+                        }
+                        refresh = 1;
+                    } else if (bu == 0x08 || (bu == 0 && key.ScanCode == SCAN_LEFT)) {
+                        browser_up(state);
+                        refresh = 1;
+                    } else if (bu == 0x09 || (bu == 0 && key.ScanCode == SCAN_RIGHT)) {
+                        browser_next_volume(state);
+                        refresh = 1;
+                    } else if (bu == 0) {
+                        switch (key.ScanCode) {
+                        case SCAN_UP:        fb_move(bs, -1); break;
+                        case SCAN_DOWN:      fb_move(bs, 1); break;
+                        case SCAN_HOME:      bs->cursor = 0; break;
+                        case SCAN_END:       bs->cursor = bs->entry_count ? bs->entry_count - 1 : 0; break;
+                        case SCAN_PAGE_UP:   fb_move(bs, -(int)browse_rows(state)); break;
+                        case SCAN_PAGE_DOWN: fb_move(bs, (int)browse_rows(state)); break;
+                        }
+                    } else if (bu >= 'A' && bu <= 'Z') {
+                        for (UINTN i = 0; i < bs->entry_count; i++) {
+                            CHAR16 c = bs->entries[i].name[0];
+                            if (c >= 'a' && c <= 'z') c -= 32;
+                            if (c == bu) { bs->cursor = i; break; }
+                        }
+                    }
+                    if (refresh || bs->cursor != before) {
+                        need_redraw = 1;
+                        if (!browse_band_set(state)) full_redraw = 1;
+                    }
+                } else if (bu == 0x0D) {
+                    close_browser(state);
+                    need_redraw = full_redraw = 1;
+                }
+                continue;
+            }
+
+            if (help_key) {
+                activate_power_action(state, POWER_HELP);
+                need_redraw = full_redraw = 1;
+                continue;
+            }
+
+            if (state->version_mode || state->snap_mode) {
+                CHAR16 vu = key.UnicodeChar;
+                if (vu >= 'a' && vu <= 'z') vu -= 32;
+                if (vu == 'V') {
+                    open_alternate(state);
+                    need_redraw = full_redraw = 1;
+                } else if (vu == 0x0D) {
+                    if (boot_alternate(state)) {
+                        state->running = 0;
+                        break;
+                    }
+                } else if (vu == 0x1B || (vu == 0 && key.ScanCode == SCAN_ESC)) {
+                    close_alternate(state);
+                    need_redraw = full_redraw = 1;
+                } else if (vu == 0 &&
+                           (key.ScanCode == SCAN_LEFT || key.ScanCode == SCAN_RIGHT ||
+                            (state->snap_mode && (key.ScanCode == SCAN_UP || key.ScanCode == SCAN_DOWN)))) {
+                    move_alternate(state, (key.ScanCode == SCAN_LEFT || key.ScanCode == SCAN_UP) ? -1 : 1);
+                    need_redraw = full_redraw = 1;
+                } else if (vu == 'S') { state->action = VISOR_ACTION_SHUTDOWN; state->running = 0; }
+                else if (vu == 'R') { state->action = VISOR_ACTION_REBOOT; state->running = 0; }
+                else if (vu == 'F') { state->action = VISOR_ACTION_FIRMWARE; state->running = 0; }
+                continue;
+            }
+
+            CHAR16 uc = key.UnicodeChar;
+            if (uc >= 'a' && uc <= 'z') uc -= 32;
+
+            if (uc == 'V') {
+                open_alternate(state);
+                need_redraw = full_redraw = 1;
+            }
+            else if (uc == 'E') {
+                if (state->focus == FOCUS_ENTRIES && state->editor_enabled && state->entry_count > 0) {
+                    editor_enter(state);
+                    need_redraw = 1; full_redraw = 1;
+                }
+            }
+            else if (VISOR_HAS_FILEBROWSE && uc == 'B') {
+                open_browser(state);
+                need_redraw = full_redraw = 1;
+            }
+            else if (uc == 'S') { state->action = VISOR_ACTION_SHUTDOWN; state->running = 0; }
+            else if (uc == 'R') { state->action = VISOR_ACTION_REBOOT; state->running = 0; }
+            else if (uc == 'F') { state->action = VISOR_ACTION_FIRMWARE; state->running = 0; }
+            else if (key.UnicodeChar == 0x1B) {
+                efi_log(L"input: Esc pressed at the menu - opening options/rescue console");
+                state->action = VISOR_ACTION_RESCUE;
+                state->running = 0;
+            }
+            else if (key.UnicodeChar == 0x0D) {
+                int power = focused_power_action(state);
+                if (power >= 0 && !activate_power_action(state, (UINTN)power))
+                    need_redraw = full_redraw = 1;
+                else
+                    state->running = 0;
+            }
+            else if (key.UnicodeChar == 0x00) {
+                switch (key.ScanCode) {
+                    case SCAN_LEFT:
+                    case SCAN_RIGHT:
+                    case SCAN_UP:
+                    case SCAN_DOWN:
+                        move_menu_focus(state, key.ScanCode);
+                        need_redraw = 1;
+                        break;
+                    case 0x17:
+                        efi_log(L"input: Esc pressed at the menu - opening options/rescue console");
+                        state->action = VISOR_ACTION_RESCUE;
+                        state->running = 0;
+                        break;
+                }
+            }
+            else if (key.UnicodeChar >= '1' && key.UnicodeChar <= '9') {
+                UINTN idx = key.UnicodeChar - '1';
+                if (idx < state->entry_count) {
+                    state->focus = FOCUS_ENTRIES;
+                    state->selected = idx;
+                    state->running = 0;
+                }
+            }
+        }
+
+        if (state->ver_fading) {
+            int N = state->anim_frames; if (N < 2) N = 2;
+            state->ver_frame++;
+            need_redraw = 1; full_redraw = 1;
+            if (state->ver_frame >= N) {
+                state->ver_fading = 0;
+                state->ver_frame = 0;
+                if (state->ver_dir < 0) {
+                    state->version_mode = 0;
+                    state->snap_mode = 0;
+                    if (state->ver_next) {
+                        int nx = state->ver_next;
+                        state->ver_next = 0;
+                        state->version_mode = (nx == 1);
+                        state->snap_mode    = (nx == 2);
+                        state->ver_what = nx;
+                        state->ver_dir = 1; state->ver_fading = 1;
+                    }
+                }
+            }
+        }
+
+        if (state->hp_anim) {
+            int N = state->anim_frames; if (N < 2) N = 2;
+            state->hp_frame++;
+            need_redraw = 1;
+            if (state->hp_frame >= N) {
+                state->hp_anim = 0;
+                state->hp_frame = 0;
+                state->hp_removal = 0;
+            }
+        }
+
+        if (state->hotplug_poll && !state->editing && !state->help_open &&
+            !browse_active(state) && !state->version_mode && !state->snap_mode &&
+            !state->page_anim && !state->hp_anim && !state->anim_active &&
+            !cap_overlay_live(state)) {
+            UINT64 now = efi_get_tick();
+            if (!state->hp_last_ms) state->hp_last_ms = now;
+            if (now - state->hp_last_ms >= 1200) {
+                state->hp_last_ms = now;
+
+                boot_entry_t *head = state->entries;
+                UINTN cnt = state->entry_count;
+                UINTN first = state->entry_count;
+
+                int mask = state->hotplug_poll(state->hotplug_ctx,
+                                               &head, &cnt, &first);
+                if (mask == 1 && cnt > state->entry_count) {
+                    gui_entries_added(state, head, cnt, first);
+                } else if (mask == 2) {
+                    gui_entries_removed(state, head, cnt, first, state->hp_row_width);
+                } else if (mask) {
+
+                    state->entries = head;
+                    state->entry_count = cnt;
+                    state->hp_anim = 0;
+                    state->hp_removal = 0;
+                    if (state->selected >= cnt && cnt)
+                        state->selected = cnt - 1;
+                }
+                if (mask) need_redraw = full_redraw = 1;
+            }
+        }
+
+        if (!state->editing && !browse_active(state) && anim_tick(state)) {
+            need_redraw = 1;
+            full_redraw = 1;
+        }
+
+        if (state->timeout_active && state->timeout > 0) {
+            UINT64 elapsed = efi_get_tick() - state->timeout_start;
+            INTN remaining = state->timeout - (INTN)(elapsed / 1000);
+            if (remaining <= 0) {
+                state->running = 0;
+            } else if (remaining != last_remaining) {
+                last_remaining = remaining;
+                need_redraw = 1;
+                full_redraw = 1;
+            }
+        }
+
+        if (!need_redraw && !state->editing && !browse_active(state) && clock_needs_tick(state)) {
+            need_redraw = 1;
+            if (!state->clock_drawn) full_redraw = 1;
+        }
+
+        if (cap_overlay_live(state)) {
+            if (cap_tick(state) == 2) { need_redraw = 1; full_redraw = 1; }
+        }
+
+        if (state->browse && fb_poll(state->browse)) {
+            need_redraw = 1;
+            if (!browse_band_set(state)) full_redraw = 1;
+        }
+
+        efi_sleep(state->browse && state->browse->loading ? 1 :
+                  (state->anim_active || state->page_anim ||
+                   state->ver_fading || state->hp_anim) ? 6
+                  : (state->cap_mode == 2 || state->cap_mode == 3 ? 6
+                  : (state->cap_status_ms > 0 &&
+                     state->cap_status_ms < CAP_TOAST_FADE_MS ? 8
+                  : (state->bg_anim ? 8
+                  : (state->cursor_active ? 12 : 30)))));
+    }
+
+    if (state->action != VISOR_ACTION_BOOT) return NULL;
+
+    boot_entry_t *selected = state->entries;
+    for (UINTN i = 0; i < state->selected && selected; i++) {
+        selected = selected->next;
+    }
+    return selected;
+}
+
+EFI_STATUS gui_prompt_password(gui_state_t *state, CHAR16 *title, CHAR16 *hint,
+                               CHAR16 **out) {
+    EFI_STATUS status;
+    EFI_INPUT_KEY key;
+    int running = 1;
+    int accepted = 0;
+
+    if (!state || !out) return EFI_INVALID_PARAMETER;
+    *out = NULL;
+
+    prompt_enter(state, title ? title : L"Password",
+                 hint ? hint : L"F2 reveals what you typed - use it to check your layout");
+
+    while (running) {
+        gui_draw_menu(state, 0);
+        draw_editor_overlay(state);
+        gui_present(state);
+
+        status = ST->ConIn->ReadKeyStroke(ST->ConIn, &key);
+        if (EFI_ERROR(status)) {
+            efi_sleep(30);
+            continue;
+        }
+
+        int r = editor_key(state, &key);
+        if (r == 1) { accepted = 1; running = 0; }
+        else if (r < 0) { running = 0; }
+    }
+
+    state->edit_secret = 0;
+    state->edit_reveal = 0;
+    state->edit_title = NULL;
+    state->edit_hint = NULL;
+    state->editing = 0;
+
+    if (!accepted) {
+        wipe16(state->edit_buf, 512);
+        state->edit_len = state->edit_cursor = 0;
+        state->edit_scroll = state->edit_scroll_px = 0;
+        return EFI_ABORTED;
+    }
+    *out = efi_strdup(state->edit_buf);
+    wipe16(state->edit_buf, 512);
+    state->edit_len = state->edit_cursor = 0;
+    state->edit_scroll = state->edit_scroll_px = 0;
+    return *out ? EFI_SUCCESS : EFI_OUT_OF_RESOURCES;
+}
+
+void gui_free_icon(icon_t *ic) {
+    if (!ic) return;
+    if (ic->scaled) efi_free_pool(ic->scaled);
+    if (ic->pixels) efi_free_pool(ic->pixels);
+    efi_free_pool(ic);
+}
+
+void gui_shutdown(gui_state_t *state) {
+
+    /* Every way out of the menu - boot, shutdown, reboot, firmware, rescue -
+     * lands here, and it is still before ExitBootServices, so this is where a
+     * boot recording gets closed out. The fade-out has already been captured
+     * by the time we are called. */
+    cap_session_finish();
+
+    boot_entry_t *entry = state->entries;
+    while (entry) {
+        if (entry->icon) { gui_free_icon(entry->icon); entry->icon = NULL; }
+        entry = entry->next;
+    }
+
+    gui_free_icon(state->background);
+    state->background = NULL;
+    anim_free(state->bg_anim);
+    state->bg_anim = NULL;
+    close_browser(state);
+    gui_free_icon(state->logo);
+    state->logo = NULL;
+    gui_free_icon(state->splash_img);
+    state->splash_img = NULL;
+    gui_free_icon(state->shutdown_icon);
+    state->shutdown_icon = NULL;
+    gui_free_icon(state->reboot_icon);
+    state->reboot_icon = NULL;
+    gui_free_icon(state->firmware_icon);
+    state->firmware_icon = NULL;
+    gui_free_icon(state->cursor_icon);
+    state->cursor_icon = NULL;
+    if (state->cursor_save) {
+        efi_free_pool(state->cursor_save);
+        state->cursor_save = NULL;
+        state->cursor_save_cap = 0;
+        state->cursor_saved = 0;
+    }
+
+    if (state->background_path) {
+        efi_free_pool(state->background_path);
+    }
+
+    gui_fill_rect(state, 0, 0, state->screen_width, state->screen_height, COLOR_BLACK);
+    gui_present(state);
+
+    if (state->backbuffer) {
+        efi_free_pool(state->backbuffer);
+        state->backbuffer = NULL;
+    }
+    if (state->scene_cache) {
+        efi_free_pool(state->scene_cache);
+        state->scene_cache = NULL;
+    }
+    if (state->blur_cache) {
+        efi_free_pool(state->blur_cache);
+        state->blur_cache = NULL;
+    }
+    if (state->blur_line) {
+        efi_free_pool(state->blur_line);
+        state->blur_line = NULL;
+    }
+    glyph_cache_flush();
+}

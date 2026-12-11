@@ -1,0 +1,18 @@
+theme=yeat
+timeout=-1
+resolution=1920x1080
+log=0
+selfheal=0
+hotplug=0
+loader_vars=0
+
+# Replace both paths with EFI applications on your own ESP.
+# Left pendant selects the first entry. Right pendant selects the second.
+entry {
+    name = "Windows"
+    kernel = \EFI\Microsoft\Boot\bootmgfw.efi
+}
+entry {
+    name = "Linux"
+    kernel = \EFI\Linux\linux.efi
+}
